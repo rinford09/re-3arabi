@@ -12,7 +12,8 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.contentOrNull
-import kotlinx.serialization.json.intOrNull
+import java.net.URLDecoder
+import java.net.URLEncoder
 
 class OscarTvProvider : MainAPI() {
 
@@ -43,16 +44,22 @@ class OscarTvProvider : MainAPI() {
 
     private fun JsonObject.int(key: String): Int? = str(key)?.toDoubleOrNull()?.toInt()
 
-    /** CDN guard redirects playback to a 1-min "تنوية" notice without this cookie (from deep_link) */
     private fun JsonObject.playCookie(): String? = try {
-        str("deep_link")?.substringAfter("cookies=", "")?.takeIf { it.isNotBlank() }
-            ?.substringBefore("&")?.let { java.net.URLDecoder.decode(it, "UTF-8") }
+        str("deep_link", "cookie", "cookies")?.let { raw ->
+            if (raw.contains("cookies=")) {
+                raw.substringAfter("cookies=", "")
+                    .takeIf { it.isNotBlank() }
+                    ?.substringBefore("&")
+                    ?.let { URLDecoder.decode(it, "UTF-8") }
+            } else {
+                raw
+            }
+        }
     } catch (_: Exception) { null }
 
     private fun JsonObject.arr(key: String): List<JsonObject> =
         ((this[key] as? JsonArray)?.mapNotNull { it as? JsonObject }) ?: emptyList()
 
-    /** flech.tn computes fresh X-Iron-* headers per URL -> required for every API call */
     private suspend fun call(path: String): JsonObject? = try {
         val url = "$mainUrl/$path"
         val h = json.parseToJsonElement(
@@ -69,7 +76,7 @@ class OscarTvProvider : MainAPI() {
         val headers = h.entries.mapNotNull { (k, v) ->
             (v as? kotlinx.serialization.json.JsonPrimitive)?.content?.let { k to it }
         }.filter { it.first !in setOf("Host", "Connection") }.toMap()
-        (app.get(url, headers = headers).text).jsonObjectSafe()
+        app.get(url, headers = headers).text.jsonObjectSafe()
     } catch (_: Exception) { null }
 
     private fun String.jsonObjectSafe(): JsonObject? = try {
@@ -96,7 +103,7 @@ class OscarTvProvider : MainAPI() {
         call(path)?.dataArr()?.mapNotNull { it.toSearch(tvType) } ?: emptyList()
 
     private suspend fun searchOne(pathPrefix: String, query: String, tvType: TvType): List<SearchResponse> =
-        call("$pathPrefix/?page=1&limit=20&search=${java.net.URLEncoder.encode(query, "UTF-8")}")
+        call("$pathPrefix/?page=1&limit=20&search=${URLEncoder.encode(query, "UTF-8")}")
             ?.dataArr()?.mapNotNull { it.toSearch(tvType) } ?: emptyList()
 
     override val mainPage = mainPageOf(
@@ -168,7 +175,7 @@ class OscarTvProvider : MainAPI() {
     }
 
     override suspend fun search(query: String): List<SearchResponse> {
-        val q = java.net.URLEncoder.encode(query.trim(), "UTF-8")
+        val q = URLEncoder.encode(query.trim(), "UTF-8")
         if (q.isBlank()) return emptyList()
         return coroutineScope {
             listOf(
@@ -298,7 +305,7 @@ class OscarTvProvider : MainAPI() {
         var got = false
         val seen = HashSet<String>()
 
-        suspend fun emit(u0: String, label: String, quality: String?, cookie: String? = null) {
+        suspend fun emit(u0: String, label: String, quality: String?, cookie: String? = null, referer: String? = null) {
             if (!u0.startsWith("http")) return
             var u = u0
             if (u.contains("newcdn.seriesmp4.com")) {
@@ -309,6 +316,14 @@ class OscarTvProvider : MainAPI() {
                 } catch (_: Exception) { return }
             }
             if (!seen.add(u)) return
+            val headers = buildMap {
+                put("User-Agent", PLAY_UA)
+                if (!cookie.isNullOrBlank()) put("Cookie", cookie)
+                if (!referer.isNullOrBlank()) {
+                    put("Referer", referer)
+                    put("Origin", mainUrl)
+                }
+            }
             callback(
                 newExtractorLink(
                     name,
@@ -316,8 +331,8 @@ class OscarTvProvider : MainAPI() {
                     u,
                     if (u.contains(".mp4")) ExtractorLinkType.VIDEO else ExtractorLinkType.M3U8,
                 ) {
-                    this.headers = if (cookie.isNullOrBlank()) mapOf("User-Agent" to PLAY_UA)
-                    else mapOf("User-Agent" to PLAY_UA, "Cookie" to cookie)
+                    this.headers = headers
+                    this.referer = referer ?: mainUrl
                     this.quality = quality?.replace("p", "")?.toIntOrNull()
                         ?.let { q -> Qualities.entries.firstOrNull { it.value == q }?.value } ?: Qualities.Unknown.value
                 }
@@ -327,21 +342,41 @@ class OscarTvProvider : MainAPI() {
 
         when {
             data.startsWith("oscar://direct/") -> {
-                emit(data.substringAfter("oscar://direct/"), "Oscar TV", "")
+                emit(data.substringAfter("oscar://direct/"), "Oscar TV", "", referer = mainUrl)
             }
 
             data.startsWith("oscar://ch/") -> {
                 data.substringAfter("oscar://ch/").split("||").forEach { entry ->
                     val (u, q) = entry.split("::", limit = 2).let { it.getOrNull(0) to it.getOrNull(1) }
-                    if (u != null) emit(u, "Oscar TV", q)
+                    if (u != null) emit(u, "Oscar TV", q, referer = mainUrl)
                 }
             }
 
             data.startsWith("oscar://player/movies/") -> {
                 val id = data.substringAfter("oscar://player/movies/", "")
                 val d = call("api/movies/show.php?id=$id")?.data() ?: return false
-                d.arr("watch_links").forEach { emit(it.str("url") ?: return@forEach, it.str("server_name") ?: "Oscar", it.str("quality"), it.playCookie()) }
-                d.arr("download_links").forEach { emit(it.str("url") ?: return@forEach, "${it.str("server_name") ?: "DL"}", it.str("quality"), it.playCookie()) }
+                val fallbackCookie = d.playCookie()
+                val fallbackReferer = d.str("deep_link", "referer") ?: mainUrl
+                d.arr("watch_links").forEach { linkObj ->
+                    val u = linkObj.str("url") ?: return@forEach
+                    emit(
+                        u,
+                        linkObj.str("server_name") ?: "Oscar",
+                        linkObj.str("quality"),
+                        linkObj.playCookie() ?: fallbackCookie,
+                        linkObj.str("referer") ?: fallbackReferer
+                    )
+                }
+                d.arr("download_links").forEach { linkObj ->
+                    val u = linkObj.str("url") ?: return@forEach
+                    emit(
+                        u,
+                        linkObj.str("server_name") ?: "DL",
+                        linkObj.str("quality"),
+                        linkObj.playCookie() ?: fallbackCookie,
+                        linkObj.str("referer") ?: fallbackReferer
+                    )
+                }
             }
 
             data.startsWith("oscar://ep/") -> {
@@ -350,8 +385,28 @@ class OscarTvProvider : MainAPI() {
                 val id = rest.substringAfter("/")
                 val apiBase = if (isAnime) "api/anime/episodes" else "api/episodes"
                 val d = call("$apiBase/show.php?id=$id")?.data() ?: return false
-                d.arr("watch_links").forEach { emit(it.str("url") ?: return@forEach, it.str("server_name") ?: "Oscar", it.str("quality"), it.playCookie()) }
-                d.arr("download_links").forEach { emit(it.str("url") ?: return@forEach, "${it.str("server_name") ?: "DL"}", it.str("quality"), it.playCookie()) }
+                val fallbackCookie = d.playCookie()
+                val fallbackReferer = d.str("deep_link", "referer") ?: mainUrl
+                d.arr("watch_links").forEach { linkObj ->
+                    val u = linkObj.str("url") ?: return@forEach
+                    emit(
+                        u,
+                        linkObj.str("server_name") ?: "Oscar",
+                        linkObj.str("quality"),
+                        linkObj.playCookie() ?: fallbackCookie,
+                        linkObj.str("referer") ?: fallbackReferer
+                    )
+                }
+                d.arr("download_links").forEach { linkObj ->
+                    val u = linkObj.str("url") ?: return@forEach
+                    emit(
+                        u,
+                        linkObj.str("server_name") ?: "DL",
+                        linkObj.str("quality"),
+                        linkObj.playCookie() ?: fallbackCookie,
+                        linkObj.str("referer") ?: fallbackReferer
+                    )
+                }
             }
         }
         return got
