@@ -1,4 +1,4 @@
-version = 1
+version = 2
 
 cloudstream {
     description = "أفلام ومسلسلات وأنمي وقنوات مباشرة — Oscar TV — سيرفرات مباشرة 360p-1080p"
@@ -14,5 +14,5 @@ cloudstream {
         "TvChannel",
         "Live",
     )
-iconUrl = "https://raw.githubusercontent.com/rinford09/re-3arabi/refs/heads/main/OscarTv/icon.png"
+    iconUrl = "https://raw.githubusercontent.com/rinford09/re-3arabi/refs/heads/main/OscarTv/icon.png"
 }
